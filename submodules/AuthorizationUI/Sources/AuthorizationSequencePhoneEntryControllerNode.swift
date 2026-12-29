@@ -508,9 +508,8 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         super.didLoad()
         
         self.titleNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.debugTap(_:))))
-        #if DEBUG && false
-        self.noticeNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.debugQrTap(_:))))
-        #endif
+        // Long press on the title shows a login QR code to be approved from a signed-in Telegram app.
+        self.titleNode.view.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.showLoginQr(_:))))
     }
     
     private var animationSnapshotView: UIView?
@@ -725,10 +724,17 @@ final class AuthorizationSequencePhoneEntryControllerNode: ASDisplayNode {
         }
     }
     
-    @objc private func debugQrTap(_ recognizer: UITapGestureRecognizer) {
-        if self.qrNode == nil {
+    @objc private func showLoginQr(_ recognizer: UILongPressGestureRecognizer) {
+        if case .began = recognizer.state, self.qrNode == nil {
+            let qrSize = CGSize(width: 200.0, height: 200.0)
             let qrNode = ASImageNode()
-            qrNode.frame = CGRect(origin: CGPoint(x: 16.0, y: 64.0 + 16.0), size: CGSize(width: 200.0, height: 200.0))
+            qrNode.frame = CGRect(origin: CGPoint(x: floor((self.view.bounds.width - qrSize.width) / 2.0), y: 64.0 + 16.0), size: qrSize)
+            
+            // White margin so that the code stays readable from a screenshot in the dark theme.
+            let backgroundView = UIView(frame: qrNode.frame.insetBy(dx: -16.0, dy: -16.0))
+            backgroundView.backgroundColor = .white
+            self.view.addSubview(backgroundView)
+            
             self.qrNode = qrNode
             self.addSubnode(qrNode)
             
