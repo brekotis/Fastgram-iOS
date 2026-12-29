@@ -1,5 +1,5 @@
 # Based on the TrollStore build recipe from ZZQtoGitHub/Fastgram-iOS.
-# Without API secrets the run only warms the Bazel cache and publishes nothing.
+# Without API secrets the run only checks that the code builds and publishes nothing.
 name: Build Fastgram IPA
 
 on:
@@ -84,13 +84,26 @@ jobs:
           echo "::error::The Metal toolchain did not become available"
           exit 1
 
-      - name: Restore Bazel cache
+      # The Bazel cache contains the API hash, so it is stored encrypted.
+      - name: Restore encrypted Bazel cache
+        continue-on-error: true
         uses: actions/cache/restore@v4
         with:
-          path: ~/telegram-bazel-cache
-          key: bazel-fastgram-${{ github.run_id }}
+          path: ~/bazel-cache.enc
+          key: bazel-enc-${{ github.run_id }}
           restore-keys: |
-            bazel-fastgram-
+            bazel-enc-
+
+      - name: Decrypt Bazel cache
+        env:
+          ARTIFACT_KEY: ${{ secrets.FASTGRAM_ARTIFACT_KEY }}
+        run: |
+          set -uo pipefail
+          if [[ -f ~/bazel-cache.enc && -n "$ARTIFACT_KEY" ]]; then
+            /usr/bin/openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -in ~/bazel-cache.enc -pass env:ARTIFACT_KEY | zstd -dc | tar -C "$HOME" -xf - || rm -rf ~/telegram-bazel-cache
+          fi
+          rm -f ~/bazel-cache.enc
+          du -sh ~/telegram-bazel-cache 2>/dev/null || echo "no cache yet"
 
       - name: Generate Fastgram configuration
         env:
@@ -165,15 +178,6 @@ jobs:
           test -n "$IPA" || { echo "::error::no IPA produced"; exit 1; }
           python3 -u ci/embed_entitlements.py "$IPA" FASTGRAM01
 
-      # The cache is saved only by key-less runs, so API keys never end up in it.
-      - name: Save Bazel cache
-        if: ${{ always() && env.HAS_KEYS != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ~/telegram-bazel-cache
-          key: bazel-fastgram-${{ github.run_id }}
-
       # Artifacts of a public repository are downloadable by others: encrypt first.
       - name: Encrypt IPA
         if: ${{ env.HAS_KEYS == 'true' }}
@@ -195,6 +199,27 @@ jobs:
           path: encrypted/Fastgram.ipa.enc
           if-no-files-found: error
           retention-days: 1
+
+      - name: Encrypt Bazel cache
+        id: pack
+        if: ${{ always() && env.HAS_KEYS == 'true' }}
+        continue-on-error: true
+        env:
+          ARTIFACT_KEY: ${{ secrets.FASTGRAM_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          test -d ~/telegram-bazel-cache
+          du -sh ~/telegram-bazel-cache; df -h /
+          tar -C "$HOME" -cf - telegram-bazel-cache | zstd -T0 -3 | /usr/bin/openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -out ~/bazel-cache.enc -pass env:ARTIFACT_KEY
+          ls -l ~/bazel-cache.enc
+
+      - name: Save encrypted Bazel cache
+        if: ${{ always() && steps.pack.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/bazel-cache.enc
+          key: bazel-enc-${{ github.run_id }}
 
       - name: Remove generated credential files
         if: ${{ always() }}
