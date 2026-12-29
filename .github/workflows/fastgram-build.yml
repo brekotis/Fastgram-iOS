@@ -1,0 +1,201 @@
+# Based on the TrollStore build recipe from ZZQtoGitHub/Fastgram-iOS.
+# Without API secrets the run only warms the Bazel cache and publishes nothing.
+name: Build Fastgram IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: fastgram-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Fastgram unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 350
+    env:
+      HAS_KEYS: ${{ secrets.FASTGRAM_API_ID != '' && secrets.FASTGRAM_API_HASH != '' && secrets.FASTGRAM_ARTIFACT_KEY != '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Select the Xcode pinned in versions.json
+        run: |
+          set -euo pipefail
+          XCODE_VERSION="$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')"
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "::error::Required Xcode ${XCODE_VERSION} is not installed on this runner."
+            find /Applications -maxdepth 1 -name 'Xcode*.app' -print
+            exit 1
+          fi
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h .
+
+      - name: Free disk space
+        run: |
+          set -uo pipefail
+          df -h /
+          KEEP="$(cd "${DEVELOPER_DIR%/Contents/Developer}" && pwd -P)"
+          for app in /Applications/Xcode*.app; do
+            if [[ ! -L "$app" && "$(cd "$app" && pwd -P)" != "$KEEP" ]]; then
+              sudo rm -rf "$app" &
+            fi
+          done
+          xcrun simctl shutdown all 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet ~/Library/Developer/CoreSimulator/Caches &
+          wait || true
+          df -h /
+
+      - name: Install the Metal toolchain
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          for attempt in $(seq 1 60); do
+            if xcrun metal --version; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The Metal toolchain did not become available"
+          exit 1
+
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-fastgram-${{ github.run_id }}
+          restore-keys: |
+            bazel-fastgram-
+
+      - name: Generate Fastgram configuration
+        env:
+          FASTGRAM_BUNDLE_ID: org.fastgram.sideload
+          FASTGRAM_API_ID: ${{ secrets.FASTGRAM_API_ID || '1' }}
+          FASTGRAM_API_HASH: ${{ secrets.FASTGRAM_API_HASH || '00000000000000000000000000000000' }}
+          FASTGRAM_TEAM_ID: "FASTGRAM01"
+          FASTGRAM_IS_INTERNAL_BUILD: "true"
+          FASTGRAM_IS_APPSTORE_BUILD: "false"
+          FASTGRAM_URL_SCHEME: "fastgram"
+        run: |
+          set -euo pipefail
+          python3 build-system/Make/GenerateFastgramConfiguration.py
+          echo "real API keys: $HAS_KEYS"
+
+      - name: Patch rules_apple for unsigned device build
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          # This is the same pinned rules_apple revision validated by AyuGram CI.
+          p = 'build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl'
+          raw = open(p, 'rb').read()
+          expected = 'b6776b1c10a2c965f01259dd95ebe1b045afc5e22b3446b8ae81d44f11c3a7da'
+          actual = hashlib.sha256(raw).hexdigest()
+          assert actual == expected, 'unexpected ios_rules.bzl revision: ' + actual
+          s = raw.decode('utf-8')
+          guard = ('    if platform_prerequisites.platform.is_device:\n'
+                   '        processor_partials.append(\n'
+                   '            partials.provisioning_profile_partial(')
+          assert s.count(guard) == 6, 'unexpected profile guard count: %d' % s.count(guard)
+          patched = s.replace(guard, guard.replace(
+              'platform.is_device:',
+              'platform.is_device and "disable_legacy_signing" not in features:'))
+          open(p, 'w', encoding='utf-8').write(patched)
+          print('patched rules_apple profile guard in 6 places')
+          PY
+          # Make.py's --bazelArguments is parsed but unused; .bazelrc applies to
+          # both project generation and the full Bazel build. disable_legacy_signing
+          # is supported by this pinned rules_apple submodule.
+          cat >> .bazelrc <<'EOF'
+
+          # Temporary Fastgram unsigned CI settings
+          build --action_env=PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          build --//Telegram:disableProvisioningProfiles=true
+          build --features=disable_legacy_signing
+          build --jobs=2
+          build --worker_max_instances=SwiftCompile=1
+          build --experimental_ui_max_stdouterr_bytes=-1
+          build --@build_bazel_rules_swift//swift:copt=-no-warnings-as-errors
+          EOF
+          echo "===== .bazelrc tail ====="
+          tail -12 .bazelrc
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p build-artifacts
+          python3 -u build-system/Make/Make.py \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build \
+            --configurationPath=build-system/fastgram-local-configuration.json \
+            --xcodeManagedCodesigning \
+            --buildNumber="${GITHUB_RUN_NUMBER}" \
+            --configuration=release_arm64 \
+            --outputBuildArtifactsPath="$PWD/build-artifacts"
+
+      - name: Embed sideload entitlements
+        run: |
+          set -euo pipefail
+          IPA="$(find build-artifacts -name '*.ipa' | head -1)"
+          test -n "$IPA" || { echo "::error::no IPA produced"; exit 1; }
+          python3 -u ci/embed_entitlements.py "$IPA" FASTGRAM01
+
+      # The cache is saved only by key-less runs, so API keys never end up in it.
+      - name: Save Bazel cache
+        if: ${{ always() && env.HAS_KEYS != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-fastgram-${{ github.run_id }}
+
+      # Artifacts of a public repository are downloadable by others: encrypt first.
+      - name: Encrypt IPA
+        if: ${{ env.HAS_KEYS == 'true' }}
+        env:
+          ARTIFACT_KEY: ${{ secrets.FASTGRAM_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          IPA="$(find build-artifacts -name '*.ipa' | head -1)"
+          test -n "$IPA"
+          mkdir -p encrypted
+          /usr/bin/openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -in "$IPA" -out encrypted/Fastgram.ipa.enc -pass env:ARTIFACT_KEY
+          ls -l encrypted
+
+      - name: Upload encrypted IPA
+        if: ${{ env.HAS_KEYS == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fastgram-IPA-encrypted
+          path: encrypted/Fastgram.ipa.enc
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove generated credential files
+        if: ${{ always() }}
+        run: rm -f build-system/fastgram-local-configuration.json
